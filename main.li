@@ -1,0 +1,295 @@
+# This implementation is a 2D port of Mike Ash's "Fluid Simulation For Dummies",
+# which is in turn based on Joe Stam's paper "Real-Time Fluid Dynamics for Games."
+
+import std.{fmt.println, collections.Vec, string.String, bytes};
+
+def InitWindow(i32 width, i32 height, *char title);
+def WindowShouldClose() bool;
+def CloseWindow();
+def SetTargetFPS(i32 fps);
+def BeginDrawing();
+def EndDrawing();
+def ClearBackground(u32 bg);
+def DrawText(*char text, i32 posX, i32 posY, i32 fontSize, u32 color);
+def DrawPixel(i32 posX, i32 posY, u32 bg);
+def DrawRectangle(i32 posX, i32 posY, i32 width, i32 height, u32 color);
+def DrawFPS(i32 posX, i32 posY);
+
+
+def floorf(f32 x) f32;
+def sinf(f32 x) f32;
+
+def N: i64 = 164;
+def SCALE: i64 = 4;
+
+def ix(i64 x, i64 y) i64 {
+    return x + y * N;
+}
+
+def FluidCube {
+    f32 dt,
+    f32 diff,
+    f32 visc,
+
+    Vec::(f32) s,
+    Vec::(f32) density,
+
+    Vec::(f32) Vx,
+    Vec::(f32) Vy,
+
+    Vec::(f32) Vx0,
+    Vec::(f32) Vy0,
+}
+
+def @Linear :: FluidCube {}
+
+def @Fn :: FluidCube {
+    def create(f32 diffusion, f32 viscosity, f32 dt) Self {
+        def v2d = Vec::(f32).with_capacity(N*N);
+        for _ in 0..(N*N) {
+            v2d.push(0.0);
+        }
+
+        return FluidCube {
+            dt = dt,
+            diff = diffusion,
+            visc = viscosity,
+
+            s = v2d.clone(),
+            density = v2d.clone(),
+
+            Vx = v2d.clone(),
+            Vy = v2d.clone(),
+
+            Vx0 = v2d.clone(),
+            Vy0 = v2d
+        };
+    }
+
+    def add_density(*self, i64 x, i64 y, f32 amount) {
+        def index = ix(x, y);
+        def val = self.density.get(index);
+        self.density.set(index, val + amount);
+    }
+
+    def add_velocity(*self, i64 x, i64 y, f32 amountX, f32 amountY) {
+        def index = ix(x, y);
+
+        def valX = self.Vx.get(index);
+        self.Vx.set(index, valX + amountX);
+
+        def valY = self.Vy.get(index);
+        self.Vy.set(index, valY + amountY);
+    }
+
+    def step(*self) {
+        diffuse(1, &self.Vx0, &self.Vx, self.visc, self.dt, 4);
+        diffuse(2, &self.Vy0, &self.Vy, self.visc, self.dt, 4);
+
+        project(&self.Vx0, &self.Vy0, &self.Vx, &self.Vy, 4);
+
+        advect(1, &self.Vx, &self.Vx0, &self.Vx0, &self.Vy0, self.dt);
+        advect(2, &self.Vy, &self.Vy0, &self.Vx0, &self.Vy0, self.dt);
+
+        project(&self.Vx, &self.Vy, &self.Vx0, &self.Vy0, 4);
+
+        diffuse(0, &self.s, &self.density, self.diff, self.dt, 4);
+        advect(0, &self.density, &self.s, &self.Vx, &self.Vy, self.dt);
+    }
+
+    def free(self) {
+        self.s.free();
+        self.density.free();
+        self.Vx.free();
+        self.Vy.free();
+        self.Vx0.free();
+        self.Vy0.free();
+    }
+}
+
+def set_bnd(i64 b, *Vec::(f32) x) {
+    for i in 1..(N - 1) {
+        x.set(ix(i, 0), if b == 2 { f32(-1.0) * x.get(ix(i, 1)) } else { x.get(ix(i, 1)) });
+        x.set(ix(i, N - 1), if b == 2 { f32(-1.0) * x.get(ix(i, N - 2)) } else { x.get(ix(i, N - 2)) });
+    }
+
+    for j in 1..(N - 1) {
+        x.set(ix(0, j), if b == 1 { f32(-1.0) * x.get(ix(1, j)) } else { x.get(ix(1, j)) });
+        x.set(ix(N - 1, j), if b == 1 { f32(-1.0) * x.get(ix(N - 2, j)) } else { x.get(ix(N - 2, j)) });
+    }
+
+    x.set(ix(0, 0), f32(0.5) * (x.get(ix(1, 0)) + x.get(ix(0, 1))));
+    x.set(ix(0, N - 1), f32(0.5) * (x.get(ix(1, N - 1)) + x.get(ix(0, N - 2))));
+    x.set(ix(N - 1, 0), f32(0.5) * (x.get(ix(N - 2, 0)) + x.get(ix(N - 1, 1))));
+    x.set(ix(N - 1, N - 1), f32(0.5) * (x.get(ix(N - 2, N - 1)) + x.get(ix(N - 1, N - 2))));
+}
+
+def lin_solve(i64 b, *Vec::(f32) x, *Vec::(f32) x0, f32 a, f32 c, i64 iter) {
+    def cRecip = f32(1.0) / c;
+    for k in 0..iter {
+        for j in 1..(N - 1) {
+            for i in 1..(N - 1) {
+                x.set(ix(i, j),
+                    (x0.get(ix(i, j))
+                    + a * (
+                        x.get(ix(i + 1, j))
+                        + x.get(ix(i - 1, j))
+                        + x.get(ix(i, j + 1))
+                        + x.get(ix(i, j - 1))
+                    )) * cRecip);
+            }
+        }
+        set_bnd(b, x);
+    }
+}
+
+def diffuse(i64 b, *Vec::(f32) x, *Vec::(f32) x0, f32 diff, f32 dt, i64 iter) {
+    def a = dt * diff * f32((N - 2) * (N - 2));
+    lin_solve(b, x, x0, a, f32(1.0) + f32(4.0) * a, iter);
+}
+
+def project(*Vec::(f32) velocX, *Vec::(f32) velocY, *Vec::(f32) p, *Vec::(f32) div, i64 iter) {
+    for j in 1..(N - 1) {
+        for i in 1..(N - 1) {
+            div.set(ix(i, j),
+                f32(-0.5) * (
+                    velocX.get(ix(i + 1, j))
+                    - velocX.get(ix(i - 1, j))
+                    + velocY.get(ix(i, j + 1))
+                    - velocY.get(ix(i, j - 1))
+                ) / f32(N));
+            p.set(ix(i, j), 0.0);
+        }
+    }
+    set_bnd(0, div);
+    set_bnd(0, p);
+    lin_solve(0, p, div, f32(1.0), f32(4.0), iter);
+
+    for j in 1..(N - 1) {
+        for i in 1..(N - 1) {
+            def valX = velocX.get(ix(i, j));
+            velocX.set(ix(i, j), valX
+                - f32(0.5)
+                * (p.get(ix(i + 1, j)) - p.get(ix(i - 1, j)))
+                * f32(N));
+            def valY = velocY.get(ix(i, j));
+            velocY.set(ix(i, j), valY
+                - f32(0.5)
+                * (p.get(ix(i, j + 1)) - p.get(ix(i, j - 1)))
+                * f32(N));
+        }
+    }
+    set_bnd(1, velocX);
+    set_bnd(2, velocY);
+}
+
+def advect(i64 b, *Vec::(f32) d, *Vec::(f32) d0, *Vec::(f32) velocX, *Vec::(f32) velocY, f32 dt) {
+    def dtx = dt * f32(N - 2);
+    def dty = dt * f32(N - 2);
+
+    def x: f32;
+    def y: f32;
+    
+    def Nfloat = f32(N - 2);
+
+    for j in 1..(N - 1) {
+        def jfloat = f32(j);
+        for i in 1..(N - 1) {
+            def ifloat = f32(i);
+            def tmp1 = dtx * velocX.get(ix(i, j));
+            def tmp2 = dty * velocY.get(ix(i, j));
+            x = ifloat - tmp1;
+            y = jfloat - tmp2;
+
+            if x < f32(0.5) {
+                x = f32(0.5);
+            }
+            if x > Nfloat + f32(0.5) {
+                x = Nfloat + f32(0.5);
+            }
+
+            def i0 = floorf(x);
+            def i1 = i0 + f32(1.0);
+
+            if y < f32(0.5) {
+                y = f32(0.5);
+            }
+            if y > Nfloat + f32(0.5) {
+                y = Nfloat + f32(0.5);
+            }
+
+            def j0 = floorf(y);
+            def j1 = j0 + f32(1.0);
+
+            def s1 = x - i0;
+            def s0 = f32(1.0) - s1;
+            def t1 = y - j0;
+            def t0 = f32(1.0) - t1;
+
+            def i0i = i64(i0);
+            def i1i = i64(i1);
+            def j0i = i64(j0);
+            def j1i = i64(j1);
+
+            d.set(ix(i, j),
+                s0 * (t0 * d0.get(ix(i0i, j0i)) + t1 * d0.get(ix(i0i, j1i)))
+                + s1 * (t0 * d0.get(ix(i1i, j0i)) + t1 * d0.get(ix(i1i, j1i)))
+            );
+        }
+    }
+
+    set_bnd(b, d);
+}
+
+def main() {
+    def cube = FluidCube.create(0.00001, 0.00001, 0.2);
+    defer cube.free();
+
+    def cx = N / 2;
+    def cy = N - 12;
+
+    def title = String.from("Fluid Sim (I hope)");
+    defer title.free();
+
+    InitWindow(i32(N * SCALE), i32(N * SCALE), title.as_cstr());
+
+    def t: f32 = 0.0;
+    while (!WindowShouldClose()) {
+        for dx in -2..3 {
+            for dy in -2..3 {
+                cube.add_density(cx + dx, cy + dy, 40.0);
+                cube.add_velocity(cx + dx, cy + dy, sinf(t) * f32(1.5), f32(-3.0));
+            }
+        }
+        t += f32(0.08);
+        cube.step();
+
+        BeginDrawing();
+        ClearBackground(0xff000000);
+
+        for i in 0..N {
+            for j in 0..N {
+                def d = cube.density.get(ix(i, j)) * f32(3.0);
+                if d > f32(1.0) {
+                    if d > f32(255.0) {
+                        d = f32(255.0);
+                    }
+                    def density = u8(d);
+                    DrawRectangle(
+                        i32(i * SCALE),
+                        i32(j * SCALE),
+                        i32(SCALE),
+                        i32(SCALE),
+                        bytes.read_u32_le([density, density, density, 0xff], 0)
+                    );
+                }
+            }
+        }
+
+        DrawFPS(10, 10);
+        EndDrawing();
+    }
+
+    CloseWindow();
+}
+
