@@ -3,7 +3,7 @@
 Ported to my own language `lilac`.
 
 
-[Fluid Sim Demo Video](./sim.mp4)
+https://github.com/user-attachments/assets/1a5ae8cb-17d5-462d-a7dd-d765f2115530
 
 
 ```sh
